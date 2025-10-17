@@ -2,6 +2,8 @@
 
 import uuid
 import asyncio
+import gc
+import logging
 from typing import Dict, Any
 from celery import Celery
 from sqlalchemy.orm import sessionmaker
@@ -12,6 +14,10 @@ from app.core.database import Base
 from app.models.database import URL, URLStatus, Document, Chunk
 from app.services.web_scraper import web_scraper
 from app.services.vector_store import vector_store
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 # Create Celery app
 celery_app = Celery(
@@ -28,9 +34,15 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 @celery_app.task(bind=True, max_retries=3)
 def process_url_task(self, url_id: str):
     """Process a URL for ingestion."""
-    db = SessionLocal()
+    db = None
+    url_record = None
     
     try:
+        logger.info(f"Starting processing for URL ID: {url_id}")
+        
+        # Create database session
+        db = SessionLocal()
+        
         # Get URL record
         url_record = db.query(URL).filter(URL.id == uuid.UUID(url_id)).first()
         
@@ -48,6 +60,8 @@ def process_url_task(self, url_id: str):
         url_record.status = URLStatus.COMPLETED
         db.commit()
         
+        logger.info(f"Successfully processed URL ID: {url_id}")
+        
         return {
             "status": "completed",
             "url_id": url_id,
@@ -56,14 +70,20 @@ def process_url_task(self, url_id: str):
         }
         
     except Exception as e:
+        logger.error(f"Error processing URL ID {url_id}: {str(e)}")
+        
         # Update status to failed
-        if 'url_record' in locals():
-            url_record.status = URLStatus.FAILED
-            url_record.error_message = str(e)
-            db.commit()
+        if url_record and db:
+            try:
+                url_record.status = URLStatus.FAILED
+                url_record.error_message = str(e)
+                db.commit()
+            except Exception as commit_error:
+                logger.error(f"Failed to update error status: {commit_error}")
         
         # Retry if we haven't exceeded max retries
         if self.request.retries < self.max_retries:
+            logger.info(f"Retrying task (attempt {self.request.retries + 1}/{self.max_retries})")
             raise self.retry(countdown=60 * (2 ** self.request.retries))
         
         return {
@@ -144,7 +164,8 @@ async def _process_url_async(url_record: URL, db) -> Dict[str, Any]:
     }
 
 
-# Configure Celery
+
+# Configure Celery with improved stability settings
 celery_app.conf.update(
     task_serializer='json',
     accept_content=['json'],
@@ -155,5 +176,13 @@ celery_app.conf.update(
     task_time_limit=30 * 60,  # 30 minutes
     task_soft_time_limit=25 * 60,  # 25 minutes
     worker_prefetch_multiplier=1,
-    worker_max_tasks_per_child=1000,
+    worker_max_tasks_per_child=50,  # Reduced to prevent memory accumulation
+    worker_max_memory_per_child=200000,  # 200MB memory limit per worker
+    task_acks_late=True,  # Acknowledge tasks after completion
+    worker_disable_rate_limits=True,  # Disable rate limiting that can cause issues
+    broker_connection_retry_on_startup=True,
+    broker_connection_retry=True,
+    broker_connection_max_retries=10,
+    result_expires=3600,  # 1 hour
+    task_reject_on_worker_lost=True,  # Reject tasks if worker is lost
 )

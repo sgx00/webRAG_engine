@@ -55,6 +55,7 @@ class WebScraper:
     
     async def _extract_content(self, html_content: str, url: str) -> Dict[str, Any]:
         """Extract and clean content from HTML."""
+        # Use html.parser instead of lxml to avoid segfaults
         soup = BeautifulSoup(html_content, 'html.parser')
         
         # Remove script and style elements
